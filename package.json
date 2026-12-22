@@ -1,0 +1,17 @@
+{
+  "name": "private-image-workbench",
+  "version": "2.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.mjs",
+    "test:staged": "node test-staged.mjs"
+  },
+  "dependencies": {
+    "sharp": "^0.34.5"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

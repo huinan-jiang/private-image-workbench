@@ -1,0 +1,40 @@
+﻿.env
+.env.*
+!.env.example
+key.env
+*.key
+node_modules/
+.DS_Store
+Thumbs.db
+npm-debug.log*
+
+# Secrets
+.env
+.env.*
+!.env.example
+key.env
+*.key
+
+# Dependencies
+node_modules/
+
+# Generated content and private data
+runs/
+source/*/sample/
+source/*/assets/qrcode.png
+
+# Logs and temporary files
+*.log
+.DS_Store
+Thumbs.db
+
+# Private login configuration
+**/config.js
+**/cookies.json
+**/cookie.json
+
+# Private sample materials
+source/小课包群发图/sample/
+
+# Third-party login helper
+source/小课包群发图/refresh-cookie.js
