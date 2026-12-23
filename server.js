@@ -146,5 +146,23 @@ const server=http.createServer(async(req,res)=>{try{
  if(p==='/')return await serve(res,path.join(ROOT,'public'),'staged.html');
  return await serve(res,path.join(ROOT,'public'),p.slice(1));
  }catch(e){if(!res.headersSent)json(res,{error:e.message},400);else res.end()}});
-const PORT=Number(process.env.PORT)||8765;
-if(process.env.WORKBENCH_TEST!=='1')server.listen(PORT,'127.0.0.1',()=>{const url='http://127.0.0.1:'+PORT;console.log('图片工作台：'+url);if(process.platform==='win32'&&process.env.OPEN_BROWSER==='1'){const child=spawn('cmd.exe',['/c','start','',url],{stdio:'ignore',windowsHide:true});child.on('error',()=>console.log('请手动打开 '+url))}});
+
+const PORT = Number(process.env.PORT) || 8765;
+const HOST = process.env.PORT ? '0.0.0.0' : '127.0.0.1';
+
+if (process.env.WORKBENCH_TEST !== '1') {
+  server.listen(PORT, HOST, () => {
+    const url = `http://${HOST}:${PORT}`;
+    console.log('图片工作台：' + url);
+
+    if (process.platform === 'win32' && process.env.OPEN_BROWSER === '1') {
+      const localUrl = 'http://127.0.0.1:' + PORT;
+      const child = spawn('cmd.exe', ['/c', 'start', '', localUrl], {
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      child.on('error', () => console.log('请手动打开 ' + localUrl));
+    }
+  });
+}
+
