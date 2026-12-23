@@ -1,4 +1,4 @@
-﻿.env
+.env
 .env.*
 !.env.example
 key.env
@@ -20,7 +20,6 @@ node_modules/
 
 # Generated content and private data
 runs/
-source/*/sample/
 source/*/assets/qrcode.png
 
 # Logs and temporary files
@@ -34,7 +33,6 @@ Thumbs.db
 **/cookie.json
 
 # Private sample materials
-source/小课包群发图/sample/
 
 # Third-party login helper
 source/小课包群发图/refresh-cookie.js
