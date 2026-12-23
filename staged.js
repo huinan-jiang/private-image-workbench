@@ -12,7 +12,15 @@ const provider=()=>({key:process.env.MODAI_API_KEY,cookie:process.env.MODAI_COOK
 const agentPlan=()=>({key:process.env.AGENT_API_KEY,base:(process.env.ARK_BASE_URL||'https://ark.cn-beijing.volces.com/api/plan/v3').replace(/\/+$/,''),model:process.env.ARK_IMAGE_MODEL||'doubao-seedream-5.0-flash'});
 const ready=()=>{const a=agentPlan();return !!a.key};
 const modelName=()=>agentPlan().model;
-const timeout=()=>AbortSignal.timeout(180000);
+const timeoutMs=()=>clamp(process.env.ARK_IMAGE_TIMEOUT_MS,1000,1800000,600000);
+const timeout=()=>AbortSignal.timeout(timeoutMs());
+const timedOut=e=>['TimeoutError','AbortError'].includes(e?.name);
+async function upstream(label,fn){
+ try{return await fn()}catch(e){
+  if(timedOut(e))throw Error(label+'超过 '+Math.round(timeoutMs()/1000)+' 秒，已停止等待。上游可能已受理，请核对用量后再手动重试。');
+  throw e;
+ }
+}
 async function upload(file,p){
  const f=new FormData();f.append('file',new Blob([await fs.readFile(file)],{type:'image/'+(file.endsWith('.jpg')||file.endsWith('.jpeg')?'jpeg':'png')}),path.basename(file));let u=new URL(p.upload);
  let r=await fetch(u,{method:'POST',body:f,headers:{cookie:p.cookie,origin:u.origin,referer:u.origin+'/'},signal:timeout()});if(!r.ok)throw Error('素材上传失败：HTTP '+r.status);let d=await r.json();if(!d.success||!d.url)throw Error('素材上传未返回 URL');return d.url;
@@ -37,16 +45,22 @@ async function makeSingleReference(refs){
  }
  return sharp({create:{width:cols*cellW,height:rows*cellH,channels:3,background:'#f4f4f4'}}).composite(composites).png().toBuffer();
 }
-async function generate(prompt,refs,w,h){
+async function generate(prompt,refs,w,h,progress=async()=>{}){
  const a=agentPlan();
  if(!a.key)throw Error('未配置 Agent Plan 专属 API Key。请在项目根目录 .env 中设置 AGENT_API_KEY。');
+ await progress("正在准备参考图");
  const reference=await makeSingleReference(refs);
  const payload={model:a.model,prompt:prompt+'\n横向5:4画幅。',size:'2K',response_format:'b64_json',watermark:true,output_format:'png'};
  if(reference)payload.image='data:image/png;base64,'+reference.toString('base64');
+ await progress('已开始请求火山方舟，等待模型返回');
+ const data=await upstream('模型请求',async()=>{
  const res=await fetch(a.base+'/images/generations',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+a.key},body:JSON.stringify(payload),signal:timeout()});
  if(!res.ok){let detail='';try{const err=await res.json();detail=err.error?.message||err.message||JSON.stringify(err)}catch{detail=await res.text().catch(()=> '')}throw Error('火山方舟 Agent Plan 调用失败（HTTP '+res.status+'）'+(detail?'：'+String(detail).slice(0,700):'。请检查 Agent Plan Key、模型权限和请求参数。'));}
- const data=await res.json(),entry=data.data?.[0];if(!entry)throw Error('Agent Plan 未返回图片数据。');let bytes;
- if(entry.b64_json)bytes=Buffer.from(entry.b64_json,'base64');else if(entry.url){const r=await fetch(entry.url,{signal:timeout()});if(!r.ok)throw Error('下载模型结果失败：HTTP '+r.status);bytes=Buffer.from(await r.arrayBuffer())}else throw Error('Agent Plan 返回结果中没有 b64_json 或 url。');
+ return await res.json();
+ });
+ await progress("模型已返回，正在处理图片");
+ const entry=data.data?.[0];if(!entry)throw Error('Agent Plan 未返回图片数据。');let bytes;
+ if(entry.b64_json)bytes=Buffer.from(entry.b64_json,'base64');else if(entry.url){bytes=await upstream('图片下载',async()=>{const r=await fetch(entry.url,{signal:timeout()});if(!r.ok)throw Error('下载模型结果失败：HTTP '+r.status);return Buffer.from(await r.arrayBuffer())})}else throw Error('Agent Plan 返回结果中没有 b64_json 或 url。');
  return sharp(bytes,{limitInputPixels:30000000}).resize(w,h,{fit:'contain',background:'#fff'}).png().toBuffer();
 }
 function sceneMock(w,h,index){
@@ -66,14 +80,22 @@ async function readImported(data,w,h){const m=String(data||'').match(/^data:imag
 
 export async function stagedRoutes({out,source,themes,assets,body,json,watermark}){
  const states=new Map(),locks=new Set();
- for(const id of await fs.readdir(out)){try{const s=JSON.parse(await fs.readFile(path.join(out,id,'staged.json'),'utf8'));states.set(s.id,s)}catch{}}
  const dir=s=>path.join(out,s.id);
- const save=async s=>{s.updated=new Date().toISOString();await fs.writeFile(path.join(dir(s),'staged.json'),JSON.stringify(s,null,2))};
+ const save=async s=>{s.updated=new Date().toISOString();const f=path.join(dir(s),'staged.json'),tmp=f+'.tmp';await fs.writeFile(tmp,JSON.stringify(s,null,2));await fs.rename(tmp,f)};
+ const log=(s,msg)=>s.logs.push({time:new Date().toISOString(),msg});
+ for(const id of await fs.readdir(out)){
+  let s;try{s=JSON.parse(await fs.readFile(path.join(out,id,'staged.json'),'utf8'))}catch{continue}
+  if(s.generation?.status==='running'){
+   Object.assign(s.generation,{status:'interrupted',step:'服务已重启，任务中断',error:'已保存的候选图可继续使用；未完成请求不会自动重试。',finishedAt:new Date().toISOString()});
+   log(s,'服务重启，后台任务已中断，不自动重试');await save(s);
+  }
+  states.set(s.id,s);
+ }
  const ref=p=>path.join(source,p);
  const chosen=(s,n)=>s.stages[n]?.candidates.find(c=>c.id===s.stages[n].selected);
  const unlink=(s,n)=>{for(let i=n;i<3;i++)s.stages[i].selected=null};
  const currentParent=(s,n)=>n===0?null:chosen(s,n-1)?.id;
- const list=()=>[...states.values()].sort((a,b)=>b.updated.localeCompare(a.updated)).map(s=>({id:s.id,title:s.config.title,updated:s.updated,progress:s.stages.filter(x=>x.selected).length}));
+ const list=()=>[...states.values()].sort((a,b)=>b.updated.localeCompare(a.updated)).map(s=>({id:s.id,title:s.config.title,updated:s.updated,progress:s.stages.filter(x=>x.selected).length,generation:s.generation??null}));
  function makePrompts(s){
   return [
    '生成 '+s.config.scene+' 的精美儿童百科3D卡通场景背景。只生成环境、自然物、建筑、知识主题道具。不要出现人类、猴子、IP形象、文字、数字或按钮。上方约25%与底部约15%留作后续文字和按钮，中下部留出人物活动空间。参考图仅用于主题和画风，移除原图人物和文字。',
@@ -94,6 +116,7 @@ export async function stagedRoutes({out,source,themes,assets,body,json,watermark
   const id=p.split('/')[3],s=states.get(id);if(!s)throw Error('未找到多轮任务');
   if(req.method==='GET'){json(res,s);return true}
   if(req.method!=='POST')throw Error('不支持的操作');if(locks.has(id))throw Error('任务正在运行，请稍后');locks.add(id);
+  let background=false;
   try{
    const b=await body(req),n=Number(b.stage);if(![0,1,2].includes(n))throw Error('无效轮次');
    const st=s.stages[n],parent=currentParent(s,n);if(n>0&&!parent)throw Error('请先确认上一轮的候选图');
@@ -106,8 +129,13 @@ export async function stagedRoutes({out,source,themes,assets,body,json,watermark
     const prompt=clean(b.prompt??s.prompts[n],20000),base=chosen(s,n-1),w=s.config.w,h=s.config.h;
     let imports=Array.isArray(b.images)?b.images.slice(0,5):[];if(mode==='import'){if(!imports.length)throw Error('请先选择图片');cnt=imports.length}
     let actions=(Array.isArray(b.actions)?b.actions:actionDefaults).map(a=>clean(a,500));if(!actions.length)actions=actionDefaults;
+    const isApi=mode==='api';
+    const g=isApi?{id:randomUUID(),stage:n,status:'running',total:cnt,completed:0,current:1,step:'正在准备参考图',startedAt:new Date().toISOString(),error:null}:null;
+    const progress=async step=>{if(g){g.step=step;await save(s)}};
+    const execute=async()=>{
     let results=[];
     for(let i=0;i<cnt;i++){
+     if(g){g.current=i+1;await progress('正在准备第 '+(i+1)+' 张参考图')}
      const cid=randomUUID(),name=cid+'.png',preview=cid+'_preview.png';let buf,label,usedPrompt=prompt,sourceKind;
      if(n===2){
       const c={title:clean(b.title??s.config.title,40),subtitle:clean(b.subtitle??s.config.subtitle,60),cta:clean(b.cta??s.config.cta,22),style:b.style==='light'?'light':'dark'};
@@ -118,18 +146,34 @@ export async function stagedRoutes({out,source,themes,assets,body,json,watermark
       const refs=n===0?[ref(s.config.themeRef)]:[path.join(dir(s),base.file),...assets.map(ref)];
       if(n===1)usedPrompt+='\n本候选动作：'+(actions[i]||actionDefaults[i%5]);
       else usedPrompt+='\n构图方案：'+['开阔全景，主体居中远置','略低视角的探索路径，有清晰前景与远景','自然侧视角，知识物件位于画面两侧','平视开阔环境，主题物件分布有层次','纵深视角，留出人物探索空间'][i%5]+'。';
-      buf=await generate(usedPrompt,refs,w,h);label='AI 生成';sourceKind='api';
+      buf=await generate(usedPrompt,refs,w,h,progress);label='AI 生成';sourceKind='api';
      }else if(n===0){
       buf=await sceneMock(w,h,i+(st.candidates.length%4));label='离线场景占位';sourceKind='mock';
      }else{
       buf=await fs.readFile(path.join(dir(s),base.file));label='未生成人物 · 流程占位';sourceKind='mock';usedPrompt+='\n待模型执行动作：'+actions.join('；');
      }
      await fs.writeFile(path.join(dir(s),name),buf);await fs.writeFile(path.join(dir(s),preview),sourceKind==='mock'?await watermark(buf):buf);
-     results.push({id:cid,parent:parent??null,file:name,url:'/runs/'+s.id+'/'+preview,label,sourceKind,prompt:usedPrompt,created:new Date().toISOString(),action:n===1?(actions[i]||actionDefaults[i%5]):null});
+     const candidate={id:cid,parent:parent??null,file:name,url:'/runs/'+s.id+'/'+preview,label,sourceKind,prompt:usedPrompt,created:new Date().toISOString(),action:n===1?(actions[i]||actionDefaults[i%5]):null};
+     results.push(candidate);
+     if(g){if(g.completed===0)unlink(s,n);st.candidates.push(candidate);g.completed++;g.step="第 "+g.completed+" 张已保存";log(s,names[n]+" · 第 "+g.completed+"/"+cnt+" 张已保存");await save(s)}
     }
-    st.candidates.push(...results);s.prompts[n]=prompt;unlink(s,n);s.logs.push({time:new Date().toISOString(),msg:names[n]+' 新增 '+results.length+' 张（'+mode+'），待人工确认'});
+    if(!g){st.candidates.push(...results);s.prompts[n]=prompt;unlink(s,n)}
+    log(s,names[n]+' 新增 '+results.length+' 张（'+mode+'），待人工确认');
+    };
+    if(g){
+     s.generation=g;s.prompts[n]=prompt;log(s,names[n]+' 后台任务已启动，共 '+cnt+' 张');await save(s);
+     json(res,s,202);background=true;
+     setImmediate(async()=>{
+      try{await execute();Object.assign(g,{status:'completed',step:'全部候选图已保存',finishedAt:new Date().toISOString()})}
+      catch(e){Object.assign(g,{status:'failed',step:'生成未全部完成',error:clean(e.message||String(e),1000),finishedAt:new Date().toISOString()});log(s,'生成失败：'+g.error)}
+      finally{try{await save(s)}catch(e){console.error('后台任务保存失败',e.message)}locks.delete(id)}
+     });
+     return true;
+    }
+    await execute();
+    if(s.generation?.stage===n)delete s.generation;
    }else throw Error('无效操作');
    await save(s);json(res,s);return true;
-  }finally{locks.delete(id)}
+  }finally{if(!background)locks.delete(id)}
  }
 }
