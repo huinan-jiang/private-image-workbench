@@ -123,7 +123,22 @@ async function serve(res,base,rel){const p=path.resolve(base,rel);if(!p.startsWi
 const handleStaged=await stagedRoutes({out,source,themes,assets,body,json,watermark});
 const server=http.createServer(async(req,res)=>{try{
  const u=new URL(req.url,'http://localhost'),p=decodeURIComponent(u.pathname);
- if(req.method==='POST'&&req.headers.origin&&!['http://127.0.0.1:'+PORT,'http://localhost:'+PORT].includes(req.headers.origin))return json(res,{error:'禁止跨站请求'},403);
+ 
+const allowedOrigins = new Set([
+  'http://127.0.0.1:' + PORT,
+  'http://localhost:' + PORT,
+  'https://private-image-workbench-production.up.railway.app'
+]);
+
+const origin = req.headers.origin;
+
+if (
+  req.method === 'POST' &&
+  origin &&
+  !allowedOrigins.has(origin)
+) {
+  return json(res, { error: '禁止跨站请求' }, 403);
+}
  if(await handleStaged(req,res,p))return;
  if(p==='/api/catalog')return json(res,catalog);
  if(p==='/api/plan'&&req.method==='POST')return json(res,plan(await body(req)));
